@@ -75,6 +75,57 @@ class BackupCLI(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(r.stdout, "")
 
+    def test_diff_reports_added_removed_bytes_mode_and_unchanged(self):
+        for path in ("removed", "mode-only", "same"):
+            (self.root / path).write_text("baseline")
+        os.chmod(self.root / "mode-only", 0o644)
+        self.assertEqual(self.create("service.conf", "removed", "mode-only", "same").returncode, 0)
+        before = self.archive
+        self.archive = self.dir / "after.tar.age"
+        (self.root / "service.conf").write_text("only-new-secret")
+        os.chmod(self.root / "mode-only", 0o600)
+        (self.root / "added").write_text("created")
+        self.assertEqual(self.create("added", "service.conf", "mode-only", "same").returncode, 0)
+        snapshots = (before.read_bytes(), self.archive.read_bytes())
+        r = self.run_cli("diff", "--before", before, "--after", self.archive, "--identity", self.identity)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        result = json.loads(r.stdout)
+        self.assertEqual(result["unchanged"], 1)
+        self.assertEqual(result["changes"], [
+            {"path": "added", "status": "added"},
+            {"path": "mode-only", "status": "changed", "content_changed": False, "mode_changed": True},
+            {"path": "removed", "status": "removed"},
+            {"path": "service.conf", "status": "changed", "content_changed": True, "mode_changed": False},
+        ])
+        self.assertFalse(result["writes"])
+        self.assertNotIn("only-new-secret", r.stdout)
+        self.assertEqual((before.read_bytes(), self.archive.read_bytes()), snapshots)
+
+    def test_diff_requires_both_archives_to_authenticate(self):
+        self.assertEqual(self.create("service.conf").returncode, 0)
+        second = self.dir / "damaged.tar.age"
+        original = self.archive.read_bytes()
+        second.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        for before, after in ((self.archive, second), (second, self.archive)):
+            r = self.run_cli("diff", "--before", before, "--after", after, "--identity", self.identity)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertEqual(r.stdout, "")
+
+    def test_diff_supports_a_second_native_identity(self):
+        self.assertEqual(self.create("service.conf").returncode, 0)
+        before = self.archive
+        alternate = self.dir / "second.txt"
+        subprocess.run(["age-keygen", "-o", str(alternate)], check=True, capture_output=True)
+        os.chmod(alternate, 0o600)
+        self.recipient = subprocess.check_output(["age-keygen", "-y", str(alternate)], text=True).strip()
+        self.archive = self.dir / "after.tar.age"
+        self.assertEqual(self.create("service.conf").returncode, 0)
+        args = ("diff", "--before", before, "--after", self.archive, "--identity", self.identity)
+        self.assertNotEqual(self.run_cli(*args).returncode, 0)
+        r = self.run_cli(*args, "--after-identity", alternate)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["unchanged"], 1)
+
     def test_reject_identity_readable_by_others(self):
         self.assertEqual(self.create("service.conf").returncode, 0)
         os.chmod(self.identity, 0o644)
