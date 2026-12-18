@@ -161,15 +161,15 @@ class BoundedReader:
         return part
 
 
-def preview(args):
-    parent, name = os.path.split(args.archive)
-    key_absolute = os.path.abspath(args.identity)
-    key_parent, key_name = os.path.split(key_absolute)
-    rows, names, total = [], set(), 0
+def inspect_archive(archive, identity, compare_root=None):
+    """Return metadata and internal signatures only after age authenticates all input."""
+    parent, name = os.path.split(archive)
+    key_parent, key_name = os.path.split(identity)
+    rows, signatures, total = [], {}, 0
     with directory(parent or ".") as folder, open_file(folder, name) as cipher:
         if os.fstat(cipher.fileno()).st_size > MAX_ARCHIVE + 1_048_576:
             raise ValueError("encrypted archive exceeds size limit")
-        with directory(key_parent) as key_dir, open_file(key_dir, key_name) as key:
+        with directory(key_parent or ".") as key_dir, open_file(key_dir, key_name) as key:
             if os.fstat(key.fileno()).st_mode & 0o077:
                 raise ValueError("identity file must not be readable by group/others (chmod 600)")
             data = key.read(4097)
@@ -185,27 +185,28 @@ def preview(args):
                      pass_fds=(fd,)) as proc, proc.stdout:
                 reader = BoundedReader(proc.stdout)
                 with contextlib.ExitStack() as stack:
-                    root = stack.enter_context(directory(args.compare_root)) if args.compare_root else None
+                    root = stack.enter_context(directory(compare_root)) if compare_root else None
                     with tarfile.open(fileobj=reader, mode="r|") as tar:
                         for member in tar:
                             relative(member.name)
                             if (not member.isreg() or member.issparse() or member.size < 0
-                                    or member.name in names or len(rows) >= MAX_FILES):
+                                    or member.name in signatures or len(rows) >= MAX_FILES):
                                 raise ValueError("unsupported archive entry")
-                            names.add(member.name)
                             total += member.size
                             if total > MAX_BYTES:
                                 raise ValueError("archive exceeds plaintext budget")
                             with tar.extractfile(member) as file:
                                 archived_hash = digest(file, member.size)
-                            row = {"path": member.name, "bytes": member.size, "mode": oct(member.mode & 0o777)}
+                            mode = member.mode & 0o777
+                            signatures[member.name] = (archived_hash, mode)
+                            row = {"path": member.name, "bytes": member.size, "mode": oct(mode)}
                             if root is not None:
                                 try:
                                     with open_file(root, member.name) as current:
                                         info = os.fstat(current.fileno())
                                         same = info.st_size == member.size and digest(current, member.size) == archived_hash
                                         row["comparison"] = ("same" if same and
-                                            stat.S_IMODE(info.st_mode) == member.mode else "different")
+                                            stat.S_IMODE(info.st_mode) == mode else "different")
                                 except FileNotFoundError:
                                     row["comparison"] = "missing"
                                 except (OSError, ValueError):
@@ -214,7 +215,32 @@ def preview(args):
                     # Drain before waiting so age authenticates through its final chunk.
                     while reader.read(65536):
                         pass
-    return {"schema_version": 1, "files": rows, "plaintext_bytes": total, "writes": False}
+    return {"schema_version": 1, "files": rows, "plaintext_bytes": total, "writes": False}, signatures
+
+
+def preview(args):
+    report, _ = inspect_archive(args.archive, args.identity, args.compare_root)
+    return report
+
+
+def diff_snapshots(args):
+    _, before = inspect_archive(args.before, args.identity)
+    _, after = inspect_archive(args.after, args.after_identity or args.identity)
+    changes, unchanged = [], 0
+    for path in sorted(before.keys() | after.keys()):
+        if path not in before:
+            changes.append({"path": path, "status": "added"})
+        elif path not in after:
+            changes.append({"path": path, "status": "removed"})
+        else:
+            old_content, old_mode = before[path]
+            new_content, new_mode = after[path]
+            if (old_content, old_mode) == (new_content, new_mode):
+                unchanged += 1
+            else:
+                changes.append({"path": path, "status": "changed", "content_changed": old_content != new_content,
+                                "mode_changed": old_mode != new_mode})
+    return {"schema_version": 1, "changes": changes, "unchanged": unchanged, "writes": False}
 
 
 def main(argv=None):
@@ -229,11 +255,16 @@ def main(argv=None):
     plan.add_argument("--archive", required=True)
     plan.add_argument("--identity", required=True)
     plan.add_argument("--compare-root")
+    diff = sub.add_parser("diff", help="compare two authenticated backups without extracting")
+    diff.add_argument("--before", required=True)
+    diff.add_argument("--after", required=True)
+    diff.add_argument("--identity", required=True)
+    diff.add_argument("--after-identity", help="use a different age identity for the after archive")
     args = parser.parse_args(argv)
     if not sys.platform.startswith("linux"):
         parser.exit(1, "BackupBento: Linux (including WSL) with procfs is required\n")
     try:
-        result = create(args) if args.command == "create" else preview(args)
+        result = {"create": create, "preview": preview, "diff": diff_snapshots}[args.command](args)
         print(json.dumps(result, indent=2, ensure_ascii=True))
         return 0
     except FileNotFoundError as exc:
